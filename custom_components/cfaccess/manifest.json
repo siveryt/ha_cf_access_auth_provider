@@ -1,12 +1,12 @@
 {
   "domain": "cfaccess",
-  "name": "CfAccess Authentication",
-  "documentation": "hacs_cf_access_auth_provider",
-  "requirements": ["cachetools>=5.0.0"],
-  "ssdp": [],
-  "zeroconf": [],
-  "homekit": {},
-  "dependencies": ["auth"],
-  "codeowners": ["@junosuarez"],
-  "version": "1.0.0"
+  "name": "Cloudflare Access Authentication",
+  "codeowners": ["@siveryt"],
+  "dependencies": ["auth", "frontend", "http"],
+  "after_dependencies": ["person"],
+  "documentation": "https://github.com/siveryt/ha_cf_access_auth_provider",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/siveryt/ha_cf_access_auth_provider/issues",
+  "requirements": [],
+  "version": "1.1.0"
 }

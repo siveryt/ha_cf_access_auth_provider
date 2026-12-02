@@ -1,106 +1,130 @@
-from urllib.parse import urljoin
-from jwt import PyJWKClient, PyJWTError, decode as decode_jwt
+"""Validation of Cloudflare Access JWTs.
+
+See https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/validating-json/
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
 from collections import namedtuple
-from typing import Optional
+from typing import Any, Optional
+
 import aiohttp
-import functools
-from cachetools import TTLCache
+from jwt import PyJWK, PyJWKSet, PyJWTError
+from jwt import decode as decode_jwt
+from jwt import get_unverified_header
 
-def time_cache(max_age, maxsize=10, typed=False):
-    def _decorator(fn):
-        @functools.lru_cache(maxsize=maxsize, typed=typed)
-        def _new(*args, __time_salt, **kwargs):
-            return fn(*args, **kwargs)
+_LOGGER = logging.getLogger(__name__)
 
-        @functools.wraps(fn)
-        def _wrapped(*args, **kwargs):
-            return _new(*args, **kwargs, __time_salt=int(time.time() / max_age))
+CfAccessAuthenticated = namedtuple(
+    "CfAccessAuthenticated", ["expires", "email", "issuer", "subject", "claims"]
+)
 
-        return _wrapped
-
-    return _decorator
-
-
-CfAccessAuthenticated = namedtuple('CfAccessAuthenticated',
-                                   ['expires', 'email', 'issuer', 'subject', 'claims'])
-
-
+JWKS_TTL = 600  # seconds
+JWKS_MIN_REFRESH_INTERVAL = 30  # seconds, limits refetches triggered by unknown key ids
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=10)
+ALGORITHMS = ["RS256"]
+LEEWAY = 30  # seconds of clock skew
 
 
 class CfAccess:
-    """Verified authentication via Cloudflare Access reverse proxy headers
-    See https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/validating-json/
-    """
+    """Verified authentication via Cloudflare Access reverse proxy headers."""
 
-    _jwks_sets = TTLCache(maxsize=10, ttl=600)
-
-    @staticmethod
-    async def jwks_client(issuer):
-        # JWKS is a scheme for sharing JWT keys via well-known url
-        # this is where CF Access stores theirs
-
-        jwks_url = urljoin(issuer, '/cdn-cgi/access/certs')
-
-
-        jwk_set = CfAccess._jwks_sets.get(issuer)
-        if not jwk_set:
-            # PyJWKClient uses blocking http, so we use aiohttp to prime its cache
-            async with aiohttp.ClientSession() as session:
-                async with session.get(jwks_url) as resp:
-                    jwk_set = await resp.json()
-                    CfAccess._jwks_sets[issuer] = jwk_set
-                    # TODO error handling
-
-        client = PyJWKClient(jwks_url, cache_keys=True)
-        client.jwk_set_cache.put(jwk_set)
-        return client
+    # issuer -> (fetched_at, {kid: PyJWK})
+    _jwks: dict[str, tuple[float, dict[str, PyJWK]]] = {}
+    _locks: dict[str, asyncio.Lock] = {}
 
     @staticmethod
-    async def check(token, issuer, audience) -> tuple[Optional[str], Optional[CfAccessAuthenticated]]:
-        """Returns either
-           `(True, CFAccessAuthenticated)`
-        or `(False, err: str)`
+    async def _fetch_keys(session: aiohttp.ClientSession, issuer: str) -> dict[str, PyJWK]:
+        url = f"{issuer}/cdn-cgi/access/certs"
+        async with session.get(url, timeout=HTTP_TIMEOUT) as resp:
+            resp.raise_for_status()
+            jwk_set = PyJWKSet.from_dict(await resp.json(content_type=None))
+        return {key.key_id: key for key in jwk_set.keys if key.key_id}
+
+    @staticmethod
+    async def signing_key(session: aiohttp.ClientSession, issuer: str, kid: str) -> PyJWK:
+        """Return the signing key with id `kid`, (re)fetching the JWKS without blocking."""
+        lock = CfAccess._locks.setdefault(issuer, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            fetched_at, keys = CfAccess._jwks.get(issuer, (0.0, {}))
+            expired = now - fetched_at > JWKS_TTL
+            # Keys are rotated by Cloudflare, so an unknown kid triggers a (rate limited) refetch
+            unknown = kid not in keys and now - fetched_at > JWKS_MIN_REFRESH_INTERVAL
+            if expired or unknown:
+                keys = await CfAccess._fetch_keys(session, issuer)
+                CfAccess._jwks[issuer] = (now, keys)
+        if kid not in keys:
+            raise KeyError("Unknown signing key")
+        return keys[kid]
+
+    @staticmethod
+    async def check(
+        session: aiohttp.ClientSession, token: str, issuer: str, audience: str
+    ) -> tuple[Optional[str], Optional[CfAccessAuthenticated]]:
+        """Validate signature, issuer, audience and lifetime of the token.
+
+        Returns `(None, CfAccessAuthenticated)` or `(error: str, None)`.
+        Never logs the token itself.
         """
-
-        issuer = issuer.rstrip('/')
+        issuer = issuer.rstrip("/")
         try:
-            # fetch the signing key
-            client = await CfAccess.jwks_client(issuer)
-            key = client.get_signing_key_from_jwt(token)
-
-            verified = decode_jwt(token, key,
-                            algorithms=['RS256'],
-                            options={
-                                 "verify_signature": True,
-                                 "require": ['exp', 'iss', 'sub', 'email']
-                            },
-                            audience=audience,
-                            issuer=issuer)
-            return None, CfAccessAuthenticated(
-                expires = verified['exp'],
-                issuer = verified['iss'],
-                email = verified['email'],
-                subject = verified['sub'],
-                claims = verified,
+            header = get_unverified_header(token)
+            if header.get("alg") not in ALGORITHMS:
+                return "UnsupportedAlgorithm", None
+            key = await CfAccess.signing_key(session, issuer, header.get("kid") or "")
+            verified = decode_jwt(
+                token,
+                key,
+                algorithms=ALGORITHMS,
+                audience=audience,
+                issuer=issuer,
+                leeway=LEEWAY,
+                options={
+                    "verify_signature": True,
+                    "require": ["exp", "iss", "aud", "sub", "email"],
+                },
             )
         except PyJWTError as err:
             return type(err).__name__, None
+        except KeyError:
+            return "UnknownSigningKey", None
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
+            _LOGGER.warning("Could not fetch Cloudflare Access signing keys: %s", type(err).__name__)
+            return "JWKSUnavailable", None
+
+        if not isinstance(verified.get("sub"), str) or not verified["sub"]:
+            return "InvalidSubject", None
+        if not isinstance(verified.get("email"), str) or "@" not in verified["email"]:
+            return "InvalidEmail", None
+
+        return None, CfAccessAuthenticated(
+            expires=verified["exp"],
+            issuer=verified["iss"],
+            email=verified["email"],
+            subject=verified["sub"],
+            claims=verified,
+        )
 
     @staticmethod
-    async def get_identity(token, issuer) -> Optional[dict]:
+    async def get_identity(
+        session: aiohttp.ClientSession, token: str, issuer: str
+    ) -> Optional[dict[str, Any]]:
         """Fetch the full identity (incl. display name) of the token owner from Cloudflare.
 
-        Best effort: returns None on any error.
+        Best effort, only used when creating a user: returns None on any error.
         See https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/application-token/#user-identity
         """
-        url = urljoin(issuer.rstrip('/') + '/', 'cdn-cgi/access/get-identity')
+        url = f"{issuer.rstrip('/')}/cdn-cgi/access/get-identity"
         try:
-            timeout = aiohttp.ClientTimeout(total=5)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers={'cookie': f'CF_Authorization={token}'}) as resp:
-                    if resp.status != 200:
-                        return None
-                    identity = await resp.json(content_type=None)
-                    return identity if isinstance(identity, dict) else None
-        except (aiohttp.ClientError, ValueError, TimeoutError):
+            async with session.get(
+                url, headers={"cookie": f"CF_Authorization={token}"}, timeout=HTTP_TIMEOUT
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                identity = await resp.json(content_type=None)
+                return identity if isinstance(identity, dict) else None
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             return None

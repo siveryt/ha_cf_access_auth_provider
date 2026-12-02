@@ -12,6 +12,7 @@ identity provider does not lead to a new user.
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from typing import Any, Dict, Optional, cast
 
 from aiohttp.web import Request
@@ -24,6 +25,8 @@ from homeassistant.auth.providers.trusted_networks import (
     IPAddress,
 )
 from homeassistant.core import callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.http import current_request
 
 from . import CfAccess
 
@@ -31,6 +34,7 @@ CONF_HEADER = "jwt_header"
 DEFAULT_HEADER = "Cf-Access-Jwt-Assertion"
 CONF_AUDIENCE = "audience"
 CONF_ISSUER = "issuer"
+CONF_LINK_EXISTING = "link_existing_users"
 
 CONF_PROVISIONING = "provisioning"
 CONF_ENABLED = "enabled"
@@ -94,6 +98,18 @@ def _display_name_from_email(email: str) -> str:
     return " ".join(word.capitalize() for word in words) or email
 
 
+def _peer_ip(request: Request) -> Optional[IPAddress]:
+    """IP of the TCP peer, i.e. the reverse proxy / cloudflared - not X-Forwarded-For."""
+    transport = request.transport
+    peername = transport.get_extra_info("peername") if transport else None
+    if not peername:
+        return None
+    try:
+        return ip_address(peername[0] if isinstance(peername, (list, tuple)) else peername)
+    except ValueError:
+        return None
+
+
 @AUTH_PROVIDERS.register("cfaccess")
 class CfAccessAuthProvider(AuthProvider):
     """CfAccess Authentication Provider.
@@ -128,23 +144,30 @@ class CfAccessAuthProvider(AuthProvider):
         )
 
     async def async_login_flow(self, context: Optional[Dict]) -> LoginFlow:
-        """Return a flow to login."""
-        assert context is not None
-        request = cast(Request, context.get("request"))
-        ip_addr = cast(IPAddress, context.get("conn_ip_address"))
+        """Return a flow to login.
+
+        The flow is started by Home Assistant's own `/auth/login_flow` view, which does not
+        pass the HTTP request. We get it from the `current_request` context variable that
+        Home Assistant's HTTP server sets for every request.
+        """
+        request = current_request.get()
+        if request is None:
+            _LOGGER.debug("Login flow not started from an HTTP request")
+            return HeaderLoginFlow(self, None, None)
 
         identity = await self.async_identity_from_request(request)
-        return HeaderLoginFlow(self, identity, ip_addr)
+        return HeaderLoginFlow(self, identity, _peer_ip(request))
 
     async def async_identity_from_request(self, request: Request) -> Optional[Identity]:
         """Validate the CfAccess JWT of the request and return the identity, or None."""
         header_name = self.config.get(CONF_HEADER) or DEFAULT_HEADER
         if request is None or header_name not in request.headers:
-            _LOGGER.info("Request header %s missing", header_name)
+            _LOGGER.debug("Request header %s missing", header_name)
             return None
 
         token = request.headers[header_name]
         err, authenticated = await CfAccess.CfAccess.check(
+            session=async_get_clientsession(self.hass),
             token=token,
             issuer=self.config[CONF_ISSUER],
             audience=self.config[CONF_AUDIENCE],
@@ -167,7 +190,7 @@ class CfAccessAuthProvider(AuthProvider):
             return identity.name
         if identity.token:
             full_identity = await CfAccess.CfAccess.get_identity(
-                identity.token, self.config[CONF_ISSUER]
+                async_get_clientsession(self.hass), identity.token, self.config[CONF_ISSUER]
             )
             if full_identity:
                 name = _display_name_from_claims(full_identity)
@@ -175,11 +198,41 @@ class CfAccessAuthProvider(AuthProvider):
                     return name
         return _display_name_from_email(identity.email)
 
+    def _is_bound(self, user: User) -> bool:
+        """Whether the user is already bound to a Cloudflare identity."""
+        return any(
+            cred.auth_provider_type == self.type
+            and cred.auth_provider_id == self.id
+            and CRED_SUBJECT in cred.data
+            for cred in user.credentials
+        )
+
+    @staticmethod
+    def _local_usernames(user: User) -> list[str]:
+        """Usernames of the user's Home Assistant (username/password) credentials."""
+        return [
+            cred.data["username"]
+            for cred in user.credentials
+            if cred.auth_provider_type == "homeassistant"
+            and isinstance(cred.data.get("username"), str)
+        ]
+
+    async def async_find_email_match(self, identity: Identity) -> Optional[User]:
+        """An existing, not yet bound user whose local username equals the email."""
+        email = identity.email.casefold()
+        for user in await self.store.async_get_users():
+            if user.system_generated or self._is_bound(user):
+                continue
+            if any(name.casefold() == email for name in self._local_usernames(user)):
+                return user
+        return None
+
     async def async_find_user(self, identity: Identity) -> Optional[User]:
         """Find the HASS user matching the identity.
 
         1. Credentials of this provider with matching issuer + subject (stable id)
-        2. Legacy: a user whose username or name exactly matches the email
+        2. Only with `link_existing_users`: a user not yet bound to a Cloudflare identity, whose
+           Home Assistant username (set by an admin) equals the email. It is bound on login.
         """
         users = [
             user
@@ -198,26 +251,15 @@ class CfAccessAuthProvider(AuthProvider):
                     _LOGGER.debug("Found user %s by subject %s", user.name, identity.subject)
                     return user
 
-        email = identity.email.casefold()
-        for user in users:
-            for cred in user.credentials:
-                # A user which is already bound to another Cloudflare identity must not be
-                # taken over via email matching
-                if (
-                    cred.auth_provider_type == self.type
-                    and cred.auth_provider_id == self.id
-                    and CRED_SUBJECT in cred.data
-                ):
-                    break
-            else:
-                for cred in user.credentials:
-                    username = cred.data.get("username")
-                    if isinstance(username, str) and username.casefold() == email:
-                        _LOGGER.debug("Found user %s by username %s", user.name, username)
-                        return user
-                if user.name and user.name.casefold() == email:
-                    _LOGGER.debug("Found user %s by name", user.name)
-                    return user
+        if self.config.get(CONF_LINK_EXISTING, False):
+            user = await self.async_find_email_match(identity)
+            if user is not None:
+                _LOGGER.info(
+                    "Linking existing user %s to Cloudflare identity %s",
+                    user.name,
+                    identity.subject,
+                )
+                return user
 
         return None
 
@@ -238,6 +280,14 @@ class CfAccessAuthProvider(AuthProvider):
         if not self.is_email_domain_allowed(identity.email):
             _LOGGER.warning(
                 "Not provisioning user %s: email domain is not in allowed_email_domains",
+                identity.email,
+            )
+            return False
+        if await self.async_find_email_match(identity) is not None:
+            # Don't silently create a second account next to an existing one
+            _LOGGER.warning(
+                "Not provisioning user %s: a Home Assistant user with this username already "
+                "exists. Set `link_existing_users: true` to link it to the Cloudflare identity",
                 identity.email,
             )
             return False
@@ -354,12 +404,15 @@ class CfAccessAuthProvider(AuthProvider):
             _LOGGER.exception("Could not create person for user %s", user.id)
 
     @callback
-    def async_validate_access(self, ip_addr: IPAddress) -> None:
+    def async_validate_access(self, ip_addr: Optional[IPAddress]) -> None:
         """Make sure the access is from trusted_proxies.
 
         Raise InvalidAuthError if not.
         Raise InvalidAuthError if trusted_proxies is not configured.
         """
+        if ip_addr is None:
+            raise InvalidAuthError("Unknown remote address")
+
         if not self.hass.http.trusted_proxies:
             _LOGGER.warning("trusted_proxies is not configured")
             raise InvalidAuthError("trusted_proxies is not configured")
@@ -376,7 +429,7 @@ class HeaderLoginFlow(LoginFlow):
         self,
         auth_provider: CfAccessAuthProvider,
         identity: Optional[Identity],
-        ip_address: IPAddress,
+        ip_address: Optional[IPAddress],
     ) -> None:
         """Initialize the login flow."""
         super().__init__(auth_provider)
