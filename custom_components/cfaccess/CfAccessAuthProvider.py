@@ -1,13 +1,21 @@
 """CfAccess Authentication provider.
 
-Get authenticated user from CfAccess signed JWT in header from reverse proxy
+Get authenticated user from CfAccess signed JWT in header from reverse proxy.
 
-This is a shallow integration - from the CfAccess JWT, we start a new HASS user session and save the tokens in the browser.
+From the CfAccess JWT, we resolve (or, with just-in-time provisioning, create) the matching
+HASS user, start a new HASS user session and save the tokens in the browser.
+
+Users are identified by the stable Cloudflare subject id (`sub`) together with the issuer (`iss`).
+These are stored in the credentials of this provider, so a changed email address at the
+identity provider does not lead to a new user.
 """
+import asyncio
 import logging
-from typing import Any, Dict, List, Optional, cast
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, cast
 
 from aiohttp.web import Request
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.auth.models import Credentials, User, UserMeta
 from homeassistant.auth.providers import AUTH_PROVIDERS, AuthProvider, LoginFlow
 from homeassistant.auth.providers.trusted_networks import (
@@ -20,10 +28,71 @@ from homeassistant.core import callback
 from . import CfAccess
 
 CONF_HEADER = "jwt_header"
+DEFAULT_HEADER = "Cf-Access-Jwt-Assertion"
 CONF_AUDIENCE = "audience"
 CONF_ISSUER = "issuer"
 
+CONF_PROVISIONING = "provisioning"
+CONF_ENABLED = "enabled"
+CONF_AUTO_USER = "automatic_user_creation"
+CONF_AUTO_PERSON = "automatic_person_creation"
+CONF_ALLOWED_DOMAINS = "allowed_email_domains"
+CONF_DEFAULT_ADMIN = "default_admin"
+
+# Keys stored in the credentials of this provider
+CRED_ISSUER = "issuer"
+CRED_SUBJECT = "subject"
+CRED_EMAIL = "email"
+CRED_USER_ID = "user_id"
+
+# Keys of the login flow result
+RESULT_USER = "user"
+RESULT_NAME = "name"
+
 _LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class Identity:
+    """Verified identity from the Cloudflare Access JWT."""
+
+    issuer: str
+    subject: str
+    email: str
+    name: Optional[str]
+    # Raw JWT, only kept to fetch the full identity when provisioning
+    token: Optional[str] = field(default=None, repr=False)
+
+
+def _normalize_issuer(issuer: str) -> str:
+    return issuer.rstrip("/")
+
+
+def _display_name_from_claims(claims: Dict[str, Any]) -> Optional[str]:
+    """Pick a display name from (custom) OIDC/SAML claims, if available."""
+    sources = [claims]
+    if isinstance(claims.get("custom"), dict):
+        sources.append(claims["custom"])
+    for source in sources:
+        name = source.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        parts = [
+            source.get(key)
+            for key in ("given_name", "family_name")
+            if isinstance(source.get(key), str) and source.get(key).strip()
+        ]
+        if parts:
+            return " ".join(part.strip() for part in parts)
+    return None
+
+
+def _display_name_from_email(email: str) -> str:
+    """Fallback: `max.mustermann@example.com` -> `Max Mustermann`."""
+    local = email.split("@", 1)[0]
+    words = [word for word in local.replace("_", ".").replace("-", ".").split(".") if word]
+    return " ".join(word.capitalize() for word in words) or email
+
 
 @AUTH_PROVIDERS.register("cfaccess")
 class CfAccessAuthProvider(AuthProvider):
@@ -34,6 +103,11 @@ class CfAccessAuthProvider(AuthProvider):
 
     DEFAULT_TITLE = "CfAccess Authentication"
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Serializes user resolution/creation, so parallel first logins don't create duplicates
+        self._provision_lock = asyncio.Lock()
+
     @property
     def type(self) -> str:
         return "cfaccess"
@@ -43,81 +117,241 @@ class CfAccessAuthProvider(AuthProvider):
         """CfAccess Authentication Provider does not support HASS MFA."""
         return False
 
+    @property
+    def provisioning(self) -> Dict[str, Any]:
+        return self.config.get(CONF_PROVISIONING) or {}
+
+    @property
+    def provisioning_enabled(self) -> bool:
+        return bool(self.provisioning.get(CONF_ENABLED)) and bool(
+            self.provisioning.get(CONF_AUTO_USER, True)
+        )
+
     async def async_login_flow(self, context: Optional[Dict]) -> LoginFlow:
         """Return a flow to login."""
         assert context is not None
         request = cast(Request, context.get("request"))
+        ip_addr = cast(IPAddress, context.get("conn_ip_address"))
 
-        header_name = self.config[CONF_HEADER] or CfAccess.CfAccessHeaderName
-        if header_name not in request.headers:
-            _LOGGER.info("Request header " + header_name + " missing, returning empty flow")
-            return HeaderLoginFlow(
-                self,
-                None,
-                [],
-                cast(IPAddress, context.get("conn_ip_address"))
-            )
+        identity = await self.async_identity_from_request(request)
+        return HeaderLoginFlow(self, identity, ip_addr)
 
+    async def async_identity_from_request(self, request: Request) -> Optional[Identity]:
+        """Validate the CfAccess JWT of the request and return the identity, or None."""
+        header_name = self.config.get(CONF_HEADER) or DEFAULT_HEADER
+        if request is None or header_name not in request.headers:
+            _LOGGER.info("Request header %s missing", header_name)
+            return None
+
+        token = request.headers[header_name]
         err, authenticated = await CfAccess.CfAccess.check(
-            token=request.headers[header_name],
-            issuer = self.config[CONF_ISSUER],
-            audience = self.config[CONF_AUDIENCE]
+            token=token,
+            issuer=self.config[CONF_ISSUER],
+            audience=self.config[CONF_AUDIENCE],
         )
-
         if err:
-            _LOGGER.info("CfAccess Error: " + err)
-            return HeaderLoginFlow(
-                self,
-                None,
-                [],
-                cast(IPAddress, context.get("conn_ip_address"))
-            )
+            _LOGGER.info("CfAccess Error: %s", err)
+            return None
 
-        # for now, the HASS users _must_ have login usernames (not diplay names) that exactly match the CfAccess email
-        # TODO: optional config mapping emails to usernames
-
-        remote_user = authenticated.email
-
-        # Translate username to id
-        users = await self.store.async_get_users()
-        available_users = [
-            user for user in users if not user.system_generated and user.is_active
-        ]
-        return HeaderLoginFlow(
-            self,
-            remote_user,
-            available_users,
-            cast(IPAddress, context.get("conn_ip_address"))
+        return Identity(
+            issuer=_normalize_issuer(authenticated.issuer),
+            subject=authenticated.subject,
+            email=authenticated.email,
+            name=_display_name_from_claims(authenticated.claims),
+            token=token,
         )
 
-    async def async_user_meta_for_credentials(
-        self, credentials: Credentials
-    ) -> UserMeta:
+    async def async_resolve_display_name(self, identity: Identity) -> str:
+        """Display name from the token claims, the Cloudflare identity endpoint or the email."""
+        if identity.name:
+            return identity.name
+        if identity.token:
+            full_identity = await CfAccess.CfAccess.get_identity(
+                identity.token, self.config[CONF_ISSUER]
+            )
+            if full_identity:
+                name = _display_name_from_claims(full_identity)
+                if name:
+                    return name
+        return _display_name_from_email(identity.email)
+
+    async def async_find_user(self, identity: Identity) -> Optional[User]:
+        """Find the HASS user matching the identity.
+
+        1. Credentials of this provider with matching issuer + subject (stable id)
+        2. Legacy: a user whose username or name exactly matches the email
+        """
+        users = [
+            user
+            for user in await self.store.async_get_users()
+            if not user.system_generated
+        ]
+
+        for user in users:
+            for cred in user.credentials:
+                if (
+                    cred.auth_provider_type == self.type
+                    and cred.auth_provider_id == self.id
+                    and cred.data.get(CRED_SUBJECT) == identity.subject
+                    and _normalize_issuer(cred.data.get(CRED_ISSUER, "")) == identity.issuer
+                ):
+                    _LOGGER.debug("Found user %s by subject %s", user.name, identity.subject)
+                    return user
+
+        email = identity.email.casefold()
+        for user in users:
+            for cred in user.credentials:
+                # A user which is already bound to another Cloudflare identity must not be
+                # taken over via email matching
+                if (
+                    cred.auth_provider_type == self.type
+                    and cred.auth_provider_id == self.id
+                    and CRED_SUBJECT in cred.data
+                ):
+                    break
+            else:
+                for cred in user.credentials:
+                    username = cred.data.get("username")
+                    if isinstance(username, str) and username.casefold() == email:
+                        _LOGGER.debug("Found user %s by username %s", user.name, username)
+                        return user
+                if user.name and user.name.casefold() == email:
+                    _LOGGER.debug("Found user %s by name", user.name)
+                    return user
+
+        return None
+
+    def is_email_domain_allowed(self, email: str) -> bool:
+        allowed = [
+            domain.casefold().lstrip("@") for domain in self.provisioning.get(CONF_ALLOWED_DOMAINS, [])
+        ]
+        if not allowed:
+            return True
+        domain = email.rsplit("@", 1)[-1].casefold()
+        return domain in allowed
+
+    async def async_may_provision(self, identity: Identity) -> bool:
+        """Whether a new user may be created for the identity."""
+        if not self.provisioning_enabled:
+            _LOGGER.info("No user for %s and provisioning is disabled", identity.email)
+            return False
+        if not self.is_email_domain_allowed(identity.email):
+            _LOGGER.warning(
+                "Not provisioning user %s: email domain is not in allowed_email_domains",
+                identity.email,
+            )
+            return False
+        users = await self.store.async_get_users()
+        if not any(not user.system_generated for user in users):
+            # HASS would make the first user the owner. That must be done via onboarding.
+            _LOGGER.warning(
+                "Not provisioning user %s: Home Assistant has no users yet, finish onboarding first",
+                identity.email,
+            )
+            return False
+        return True
+
+    async def async_user_meta_for_credentials(self, credentials: Credentials) -> UserMeta:
         """Return extra user metadata for credentials.
 
-        Trusted network auth provider should never create new user.
-        TODO: yeah it should, this should be managed on the CfAccess side, not HASS
+        Only used if HASS has to create the user itself - normally we create and link the user
+        in async_get_or_create_credentials already.
         """
-        raise NotImplementedError
+        if not self.provisioning_enabled:
+            raise InvalidUserError
+        default_admin = bool(self.provisioning.get(CONF_DEFAULT_ADMIN, False))
+        return UserMeta(
+            name=credentials.data.get(CRED_EMAIL),
+            is_active=True,
+            group=GROUP_ID_ADMIN if default_admin else GROUP_ID_USER,
+            local_only=False,
+        )
 
-    async def async_get_or_create_credentials(
-        self, flow_result: Dict[str, str]
-    ) -> Credentials:
-        """Get credentials based on the flow result."""
-        user_id = flow_result["user"]
+    async def async_get_or_create_credentials(self, flow_result: Dict[str, str]) -> Credentials:
+        """Get credentials based on the flow result, creating the user if needed."""
+        identity = Identity(
+            issuer=flow_result[CRED_ISSUER],
+            subject=flow_result[CRED_SUBJECT],
+            email=flow_result[CRED_EMAIL],
+            name=flow_result.get(RESULT_NAME),
+        )
 
-        users = await self.store.async_get_users()
-        for user in users:
-            if not user.system_generated and user.is_active and user.id == user_id:
-                for credential in await self.async_credentials():
-                    if credential.data["user_id"] == user_id:
-                        return credential
-                cred = self.async_create_credentials({"user_id": user_id})
-                await self.store.async_link_user(user, cred)
+        async with self._provision_lock:
+            user = await self.async_find_user(identity)
+
+            if user is None:
+                if not await self.async_may_provision(identity):
+                    raise InvalidUserError
+                user = await self._async_create_user(identity)
+            elif flow_result.get(RESULT_USER) and flow_result[RESULT_USER] != user.id:
+                # The resolution changed between flow start and finish
+                raise InvalidUserError
+
+            return await self._async_get_or_link_credentials(user, identity)
+
+    async def _async_get_or_link_credentials(self, user: User, identity: Identity) -> Credentials:
+        for cred in user.credentials:
+            if cred.auth_provider_type != self.type or cred.auth_provider_id != self.id:
+                continue
+            if cred.data.get(CRED_SUBJECT) == identity.subject:
+                if cred.data.get(CRED_EMAIL) != identity.email:
+                    cred.data[CRED_EMAIL] = identity.email
+                    self.store._async_schedule_save()
+                return cred
+            if CRED_SUBJECT not in cred.data:
+                # Upgrade legacy credentials (only {"user_id": ...}) to the stable identity
+                cred.data.update(self._credential_data(user, identity))
+                self.store._async_schedule_save()
                 return cred
 
-        # We only allow login as existing HASS user
-        raise InvalidUserError
+        cred = self.async_create_credentials(self._credential_data(user, identity))
+        await self.store.async_link_user(user, cred)
+        return cred
+
+    @staticmethod
+    def _credential_data(user: User, identity: Identity) -> Dict[str, str]:
+        return {
+            CRED_USER_ID: user.id,
+            CRED_ISSUER: identity.issuer,
+            CRED_SUBJECT: identity.subject,
+            CRED_EMAIL: identity.email,
+        }
+
+    async def _async_create_user(self, identity: Identity) -> User:
+        default_admin = bool(self.provisioning.get(CONF_DEFAULT_ADMIN, False))
+        name = identity.name or _display_name_from_email(identity.email)
+
+        user = await self.hass.auth.async_create_user(
+            name,
+            group_ids=[GROUP_ID_ADMIN if default_admin else GROUP_ID_USER],
+            local_only=False,
+        )
+        _LOGGER.info(
+            "Provisioned new user %s (%s) for %s, admin=%s",
+            name,
+            user.id,
+            identity.email,
+            default_admin,
+        )
+
+        if self.provisioning.get(CONF_AUTO_PERSON, True):
+            await self._async_create_person(name, user)
+
+        return user
+
+    async def _async_create_person(self, name: str, user: User) -> None:
+        if "person" not in self.hass.config.components:
+            _LOGGER.warning("person integration is not loaded, not creating a person for %s", name)
+            return
+        # pylint: disable-next=import-outside-toplevel
+        from homeassistant.components.person import async_create_person
+
+        try:
+            await async_create_person(self.hass, name, user_id=user.id)
+            _LOGGER.info("Created person %s for user %s", name, user.id)
+        except Exception:  # pylint: disable=broad-except
+            # The login must not fail just because the person could not be created
+            _LOGGER.exception("Could not create person for user %s", user.id)
 
     @callback
     def async_validate_access(self, ip_addr: IPAddress) -> None:
@@ -130,10 +364,7 @@ class CfAccessAuthProvider(AuthProvider):
             _LOGGER.warning("trusted_proxies is not configured")
             raise InvalidAuthError("trusted_proxies is not configured")
 
-        if not any(
-            ip_addr in trusted_network
-            for trusted_network in self.hass.http.trusted_proxies
-        ):
+        if not any(ip_addr in trusted_network for trusted_network in self.hass.http.trusted_proxies):
             _LOGGER.warning("Remote IP not in trusted proxies: %s", ip_addr)
             raise InvalidAuthError("Not in trusted_proxies")
 
@@ -144,39 +375,48 @@ class HeaderLoginFlow(LoginFlow):
     def __init__(
         self,
         auth_provider: CfAccessAuthProvider,
-        remote_user: str,
-        available_users: List[User],
-        ip_address: IPAddress
+        identity: Optional[Identity],
+        ip_address: IPAddress,
     ) -> None:
         """Initialize the login flow."""
         super().__init__(auth_provider)
-        self._available_users = available_users
-        self._remote_user = remote_user
+        self._identity = identity
         self._ip_address = ip_address
 
     async def async_step_init(self, user_input=None) -> Dict[str, Any]:
         """Handle the step of the form."""
+        provider = cast(CfAccessAuthProvider, self._auth_provider)
 
         try:
             _LOGGER.debug("Validating access for IP: %s", self._ip_address)
-            cast(CfAccessAuthProvider, self._auth_provider).async_validate_access(
-                self._ip_address
-            )
+            provider.async_validate_access(self._ip_address)
         except InvalidAuthError as exc:
             _LOGGER.debug("Invalid auth: %s", exc)
             return self.async_abort(reason="not_allowed")
 
-        for user in self._available_users:
-            _LOGGER.debug("Checking user: %s", user.name)
-            for cred in user.credentials:
-                if "username" in cred.data:
-                    _LOGGER.debug("Found username in credentials: %s", cred.data["username"])
-                    if cred.data["username"] == self._remote_user:
-                        _LOGGER.debug("Username match found, finishing login flow")
-                        return await self.async_finish({"user": user.id})
-            if user.name == self._remote_user:
-                _LOGGER.debug("User name match found, finishing login flow")
-                return await self.async_finish({"user": user.id})
+        identity = self._identity
+        if identity is None:
+            return self.async_abort(reason="not_allowed")
 
-        _LOGGER.debug("No matching user found")
-        return self.async_abort(reason="not_allowed")
+        result: Dict[str, str] = {
+            CRED_ISSUER: identity.issuer,
+            CRED_SUBJECT: identity.subject,
+            CRED_EMAIL: identity.email,
+        }
+
+        user = await provider.async_find_user(identity)
+        if user is not None:
+            if not user.is_active:
+                _LOGGER.info("User %s is not active", user.name)
+                return self.async_abort(reason="not_allowed")
+            _LOGGER.debug("Matched existing user %s, finishing login flow", user.name)
+            result[RESULT_USER] = user.id
+            return await self.async_finish(result)
+
+        if not await provider.async_may_provision(identity):
+            _LOGGER.debug("No matching user found")
+            return self.async_abort(reason="not_allowed")
+
+        _LOGGER.debug("No matching user found, will provision %s", identity.email)
+        result[RESULT_NAME] = await provider.async_resolve_display_name(identity)
+        return await self.async_finish(result)

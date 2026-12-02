@@ -11,7 +11,7 @@ This custom component allows you to delegate authentication to a [Cloudflare Acc
    3. `cloudflared` tunnel to local reverse proxy
    4. Local Home Assistant instance
 3. You're comfortable with reverse proxies and other network config.
-4. Your Home Assistant users have `username` values that exactly match the email addresses Cloudflare Access is authenticating.
+4. Either your Home Assistant users have `username` values that exactly match the email addresses Cloudflare Access is authenticating, or you enable [just-in-time provisioning](#just-in-time-provisioning).
 5. It's useful for me, maybe it will be useful for you, but it might not work at all. I'm sorry if it causes frustration. Please consider this very experimental.
 
 ## Installation
@@ -32,6 +32,9 @@ cfaccess:
   # jwt_header: Cf-Access-Jwt-Assertion
   # Optionally enable debug mode to see the headers Home-Assistant gets
   debug: true
+  # Optionally create Home Assistant users on their first login, see below
+  # provisioning:
+  #   enabled: true
 # Optionally, if something is not working right, add this block below to get more information
 logger:
   default: info
@@ -63,7 +66,42 @@ On an incoming request:
 
 Instead of Home Assistant showing a login page, that's now CFA's job.
 
-For now, you still have to manually configure users in Home Assistant, but the general paradigm of "zero trust" network access makes me think I might change that in the future, so that users are created first in CFA and then created on the fly in Home Assistant, like they would be in other applications.
+## Just-in-time provisioning
+
+Users can be created in Home Assistant on their first successful login through Cloudflare Access. Users that already exist are simply logged in.
+
+```yaml
+cfaccess:
+  issuer: https://<yourteam>.cloudflareaccess.com
+  audience: <audience ID token from Application Overview>
+  jwt_header: Cf-Access-Jwt-Assertion
+  debug: false
+
+  provisioning:
+    enabled: true                    # default: false
+    automatic_user_creation: true    # default: true, create missing users
+    automatic_person_creation: true  # default: true, create a linked person entity
+    allowed_email_domains:           # default: [] = every user Cloudflare lets through
+      - example.com
+    default_admin: false             # default: false, new users join the "Users" group
+```
+
+| Topic | Behaviour |
+| --- | --- |
+| User creation | On the first successful login, if no matching user exists and the email domain is allowed |
+| Person creation | A person linked to the new user (needs the `person` integration, part of `default_config`) |
+| Password | None. Provisioned users only have Cloudflare Access credentials, so they can't log in with a username and password, e.g. on the local network |
+| User identification | The stable Cloudflare subject id (`sub`) plus the issuer, stored in the user's credentials. A changed email address does not create a new user |
+| Admin rights | No, unless `default_admin: true` |
+| Display name | From the token claims (`name`, `given_name`/`family_name`, also in `custom`), else from Cloudflare's `get-identity` endpoint, else derived from the email (`max.mustermann@…` → `Max Mustermann`) |
+| User switch | The frontend compares the current Cloudflare identity with the one the stored Home Assistant session belongs to. If they differ, the stored session is dropped and a fresh login starts |
+
+Matching an incoming login to an existing user, in order:
+
+1. A user whose Cloudflare Access credentials have the same issuer and subject.
+2. Otherwise (only for users that are not yet bound to another Cloudflare identity), a user whose username or name equals the email address. These users get bound to the Cloudflare subject on their next login, so later email changes don't matter.
+
+`allowed_email_domains` only limits the creation of new users; users that already exist can still log in. Who may log in at all is still decided by your Cloudflare Access policy. Deactivated users are not recreated, they are rejected.
 
 ## Help! Everything is broken!
 

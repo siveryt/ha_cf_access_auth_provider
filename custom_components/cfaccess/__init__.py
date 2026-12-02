@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from http import HTTPStatus
 import os.path
@@ -14,7 +15,7 @@ from homeassistant.components.auth.login_flow import LoginFlowIndexView
 from homeassistant.components.http.ban import log_invalid_auth
 from homeassistant.components.http.data_validator import RequestDataValidator
 from homeassistant.core import HomeAssistant
-from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.http import HomeAssistantView, StaticPathConfig
 from homeassistant.components.frontend import add_extra_js_url
 
 from . import CfAccessAuthProvider
@@ -33,6 +34,17 @@ CONFIG_SCHEMA = vol.Schema(
                 vol.Required("audience"): cv.string,
                 vol.Required("issuer"): cv.string,
                 vol.Optional("debug", default=False): cv.boolean,
+                vol.Optional("provisioning", default={}): vol.Schema(
+                    {
+                        vol.Optional("enabled", default=False): cv.boolean,
+                        vol.Optional("automatic_user_creation", default=True): cv.boolean,
+                        vol.Optional("automatic_person_creation", default=True): cv.boolean,
+                        vol.Optional("allowed_email_domains", default=[]): vol.All(
+                            cv.ensure_list, [cv.string]
+                        ),
+                        vol.Optional("default_admin", default=False): cv.boolean,
+                    }
+                ),
             }
         )
     },
@@ -85,7 +97,32 @@ async def async_setup(hass: HomeAssistant, config):
     providers.update(hass.auth._providers)
     hass.auth._providers = providers
     _LOGGER.debug("Injected CfAccess auth provider")
+
+    # Lets the frontend detect a change of the Cloudflare user, see store-token.js
+    hass.http.register_view(CfAccessIdentityView(provider))
     return True
+
+
+class CfAccessIdentityView(HomeAssistantView):
+    """Return an opaque id of the Cloudflare identity of the current request.
+
+    Used by the frontend to drop stored HASS tokens when a different Cloudflare user
+    is logged in in the same browser. Only a hash is returned, no personal data.
+    """
+
+    url = "/api/cfaccess/identity"
+    name = "api:cfaccess:identity"
+    requires_auth = False
+
+    def __init__(self, provider: CfAccessAuthProvider.CfAccessAuthProvider) -> None:
+        self._provider = provider
+
+    async def get(self, request: Request) -> Response:
+        identity = await self._provider.async_identity_from_request(request)
+        if identity is None:
+            return self.json({"id": None})
+        digest = hashlib.sha256(f"{identity.issuer}\n{identity.subject}".encode()).hexdigest()
+        return self.json({"id": digest})
 
 
 def get_actual_ip(request: Request) -> str:

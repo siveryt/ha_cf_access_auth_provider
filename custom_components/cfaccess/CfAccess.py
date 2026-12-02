@@ -22,7 +22,7 @@ def time_cache(max_age, maxsize=10, typed=False):
 
 
 CfAccessAuthenticated = namedtuple('CfAccessAuthenticated',
-                                   ['expires', 'email', 'issuer'])
+                                   ['expires', 'email', 'issuer', 'subject', 'claims'])
 
 
 
@@ -62,22 +62,45 @@ class CfAccess:
         or `(False, err: str)`
         """
 
-        # fetch the signing key
-        client = await CfAccess.jwks_client(issuer)
-        key= client.get_signing_key_from_jwt(token)
-
+        issuer = issuer.rstrip('/')
         try:
+            # fetch the signing key
+            client = await CfAccess.jwks_client(issuer)
+            key = client.get_signing_key_from_jwt(token)
+
             verified = decode_jwt(token, key,
                             algorithms=['RS256'],
                             options={
                                  "verify_signature": True,
-                                 "require": ['exp']
+                                 "require": ['exp', 'iss', 'sub', 'email']
                             },
-                            audience=audience)
+                            audience=audience,
+                            issuer=issuer)
             return None, CfAccessAuthenticated(
                 expires = verified['exp'],
                 issuer = verified['iss'],
-                email = verified['email']
+                email = verified['email'],
+                subject = verified['sub'],
+                claims = verified,
             )
         except PyJWTError as err:
             return type(err).__name__, None
+
+    @staticmethod
+    async def get_identity(token, issuer) -> Optional[dict]:
+        """Fetch the full identity (incl. display name) of the token owner from Cloudflare.
+
+        Best effort: returns None on any error.
+        See https://developers.cloudflare.com/cloudflare-one/identity/authorization-cookie/application-token/#user-identity
+        """
+        url = urljoin(issuer.rstrip('/') + '/', 'cdn-cgi/access/get-identity')
+        try:
+            timeout = aiohttp.ClientTimeout(total=5)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers={'cookie': f'CF_Authorization={token}'}) as resp:
+                    if resp.status != 200:
+                        return None
+                    identity = await resp.json(content_type=None)
+                    return identity if isinstance(identity, dict) else None
+        except (aiohttp.ClientError, ValueError, TimeoutError):
+            return None
